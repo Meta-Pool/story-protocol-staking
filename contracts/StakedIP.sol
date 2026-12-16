@@ -40,7 +40,10 @@ contract StakedIP is Initializable, ERC4626Upgradeable, Ownable2StepUpgradeable,
     /// @dev Minimum time between two slash reports
     uint16 private constant SLASH_REPORT_TIMELOCK = 4 hours;
 
-    /// @dev Upper bound for the expected unbonding window used by the permissionless unstake.
+    /// @dev Bounds for the expected unbonding window used by the permissionless unstake.
+    /// Story unbonding is 14 days; the minimum keeps a margin for payout delays so the same shortfall
+    /// is not unstaked twice. Recommended value: 21 days.
+    uint32 public constant MIN_UNBONDING_WINDOW = 16 days;
     uint32 public constant MAX_UNBONDING_WINDOW = 90 days;
 
     /// *****************
@@ -287,10 +290,17 @@ contract StakedIP is Initializable, ERC4626Upgradeable, Ownable2StepUpgradeable,
     }
 
     /// @notice Set how long an unstake is counted as in flight. Zero disables `unstakeForWithdrawals()`.
-    /// @dev Should be the Story unbonding period plus a safety margin for the payout queue. Too short a window
-    /// lets a caller unstake the same shortfall twice; too long only delays the permissionless fallback.
+    /// @dev Must be the Story unbonding period plus a safety margin for the payout queue, so it is bounded to
+    /// [MIN_UNBONDING_WINDOW, MAX_UNBONDING_WINDOW]. Too short a window lets a caller unstake the same
+    /// shortfall twice (extra IP lands in Withdrawal and is restaked: lost yield, not funds); too long only
+    /// delays the permissionless fallback. Err on the long side.
+    /// After an upgrade, call `setUnbondingInFlight()` for unstakes still unbonding BEFORE enabling this.
     function updateUnbondingWindow(uint32 _unbondingWindow) external onlyOwner {
-        require(_unbondingWindow <= MAX_UNBONDING_WINDOW, InvalidUnbondingWindow(_unbondingWindow));
+        require(
+            _unbondingWindow == 0 ||
+                (_unbondingWindow >= MIN_UNBONDING_WINDOW && _unbondingWindow <= MAX_UNBONDING_WINDOW),
+            InvalidUnbondingWindow(_unbondingWindow)
+        );
         unbondingWindow = _unbondingWindow;
 
         emit UpdateUnbondingWindow(msg.sender, _unbondingWindow);
@@ -405,7 +415,7 @@ contract StakedIP is Initializable, ERC4626Upgradeable, Ownable2StepUpgradeable,
     {
         bytes32 validatorPubkeyHash = keccak256(_validatorCmpPubkey);
         uint256 validatorStakeAfterUnstake = _validatorStake[validatorPubkeyHash] - _amount;
-        require(validatorStakeAfterUnstake >= 1024 || validatorStakeAfterUnstake == 0, InvalidUnstake(validatorStakeAfterUnstake));
+        require(_isValidRemainingStake(validatorStakeAfterUnstake), InvalidUnstake(validatorStakeAfterUnstake));
 
         ipTokenStaking.unstake{ value: msg.value }(
             _validatorCmpPubkey,
@@ -430,6 +440,11 @@ contract StakedIP is Initializable, ERC4626Upgradeable, Ownable2StepUpgradeable,
     /// @dev The caller pays the Story staking fee (msg.value == ipTokenStaking.fee()). The fee is refunded
     /// when idle IP alone covers the shortfall. Can only ever unstake the shortfall reported by
     /// `withdrawalShortfall()`, rounded up to Story's minimum unstake and rounding rules.
+    /// Trade-off: the operator bot may skip unstaking when upcoming rewards (~10 days) would cover a small
+    /// shortfall. This function does not consider rewards, so a caller can unstake anyway. The cost is some
+    /// yield on that amount, and only when a real shortfall exists; the operator can restake any excess
+    /// with `Withdrawal.sendIPToRestake()`. It also picks the largest validator, not the target %; the
+    /// operator can rebalance later with `redelegate()`.
     function unstakeForWithdrawals() external payable onlyFullyOperational checkStakingOperationsFee {
         require(unbondingWindow > 0, PermissionlessUnstakeDisabled());
 
@@ -488,7 +503,7 @@ contract StakedIP is Initializable, ERC4626Upgradeable, Ownable2StepUpgradeable,
     {
         bytes32 oldValidatorPubkeyHash = keccak256(_oldValidatorCmpPubkey);
         uint256 oldValidatorRemainingStake = _validatorStake[oldValidatorPubkeyHash] - _amount;
-        require(oldValidatorRemainingStake >= 1024 || oldValidatorRemainingStake == 0, InvalidRedelegate(oldValidatorRemainingStake));
+        require(_isValidRemainingStake(oldValidatorRemainingStake), InvalidRedelegate(oldValidatorRemainingStake));
 
         ipTokenStaking.redelegate{ value: msg.value }(
             _oldValidatorCmpPubkey,
@@ -691,6 +706,12 @@ contract StakedIP is Initializable, ERC4626Upgradeable, Ownable2StepUpgradeable,
     /// ***********
     /// * Private *
     /// ***********
+
+    /// @dev A validator must keep at least Story's minimum stake (1024 IP on mainnet) or be fully unstaked.
+    /// Previously compared against the literal 1024, i.e. 1024 wei.
+    function _isValidRemainingStake(uint256 _remaining) private view returns (bool) {
+        return _remaining == 0 || _remaining >= ipTokenStaking.minStakeAmount();
+    }
 
     /// @dev Adds `_amount` to the in-flight unbonding and extends its window. Amounts of an expired window
     /// are dropped, since they should already be in the Withdrawal contract.

@@ -8,7 +8,7 @@ const {
   GWEI,
 } = require("./fixtures/deployContracts");
 
-const UNBONDING_WINDOW = 16n * ONE_DAY_SECONDS;
+const UNBONDING_WINDOW = 21n * ONE_DAY_SECONDS;
 const VAL0 = DUMMY_VALIDATOR_SET[0].publicKey;
 const VAL1 = DUMMY_VALIDATOR_SET[1].publicKey;
 
@@ -53,8 +53,17 @@ describe("Staked IP - permissionless unstakeForWithdrawals()", function () {
 
       await expect(StakedIPContract.connect(alice).updateUnbondingWindow(UNBONDING_WINDOW))
         .to.be.revertedWithCustomError(StakedIPContract, "OwnableUnauthorizedAccount");
+      const min = await StakedIPContract.MIN_UNBONDING_WINDOW();
+      expect(min).to.equal(16n * ONE_DAY_SECONDS);
       await expect(StakedIPContract.connect(owner).updateUnbondingWindow(max + 1n))
         .to.be.revertedWithCustomError(StakedIPContract, "InvalidUnbondingWindow");
+      await expect(StakedIPContract.connect(owner).updateUnbondingWindow(min - 1n))
+        .to.be.revertedWithCustomError(StakedIPContract, "InvalidUnbondingWindow");
+      await expect(StakedIPContract.connect(owner).updateUnbondingWindow(14n * ONE_DAY_SECONDS))
+        .to.be.revertedWithCustomError(StakedIPContract, "InvalidUnbondingWindow");
+      await StakedIPContract.connect(owner).updateUnbondingWindow(min);
+      await StakedIPContract.connect(owner).updateUnbondingWindow(max);
+      await StakedIPContract.connect(owner).updateUnbondingWindow(0); // disabling is always allowed
       await expect(StakedIPContract.connect(owner).updateUnbondingWindow(UNBONDING_WINDOW))
         .to.emit(StakedIPContract, "UpdateUnbondingWindow")
         .withArgs(owner.address, UNBONDING_WINDOW);
@@ -280,7 +289,7 @@ describe("Staked IP - permissionless unstakeForWithdrawals()", function () {
         WithdrawalContract.target,
         ethers.toQuantity(ethers.parseEther("2000")),
       ]);
-      await time.increase(3n * ONE_DAY_SECONDS); // window expired
+      await time.increase(8n * ONE_DAY_SECONDS); // 22 days > 21-day window: expired
 
       expect(await StakedIPContract.unbondingInFlight()).to.equal(0);
       expect(await StakedIPContract.withdrawalShortfall()).to.equal(0);
@@ -303,6 +312,40 @@ describe("Staked IP - permissionless unstakeForWithdrawals()", function () {
       await expect(
         StakedIPContract.connect(bob).unstakeForWithdrawals({ value: FEE })
       ).to.be.revertedWithCustomError(StakedIPContract, "PendingWithdrawalsFullyCovered");
+    });
+  });
+  describe("Operator minimum remaining stake", function () {
+    it("[PU16] operator unstake must leave at least minStakeAmount (1024 IP) or zero", async function () {
+      const { StakedIPContract, operator, alice, FEE } = await loadFixture(deployStoryPoolFixture);
+      await StakedIPContract.connect(alice).depositIP(alice.address, { value: ethers.parseEther("1100") });
+      await StakedIPContract.connect(operator).stake(VAL0, ethers.parseEther("1100"), 0, "0x"); // VAL0: 2124
+
+      // Leaving 500 IP used to pass (500e18 >= 1024 wei). It must now revert.
+      await expect(
+        StakedIPContract.connect(operator).unstake(VAL0, ethers.parseEther("1624"), 0, "0x", { value: FEE })
+      ).to.be.revertedWithCustomError(StakedIPContract, "InvalidUnstake").withArgs(ethers.parseEther("500"));
+
+      // Leaving exactly 1024 IP is fine.
+      await StakedIPContract.connect(operator).unstake(VAL0, ethers.parseEther("1100"), 0, "0x", { value: FEE });
+      expect(await StakedIPContract.getValidatorStake(VAL0)).to.equal(ethers.parseEther("1024"));
+
+      // Unstaking everything is fine.
+      await StakedIPContract.connect(operator).unstake(VAL0, ethers.parseEther("1024"), 0, "0x", { value: FEE });
+      expect(await StakedIPContract.getValidatorStake(VAL0)).to.equal(0);
+    });
+
+    it("[PU17] operator redelegate must leave at least minStakeAmount (1024 IP) or zero", async function () {
+      const { StakedIPContract, operator, alice, FEE } = await loadFixture(deployStoryPoolFixture);
+      await StakedIPContract.connect(alice).depositIP(alice.address, { value: ethers.parseEther("1100") });
+      await StakedIPContract.connect(operator).stake(VAL0, ethers.parseEther("1100"), 0, "0x"); // VAL0: 2124
+
+      await expect(
+        StakedIPContract.connect(operator).redelegate(VAL0, VAL1, ethers.parseEther("1624"), 0, { value: FEE })
+      ).to.be.revertedWithCustomError(StakedIPContract, "InvalidRedelegate").withArgs(ethers.parseEther("500"));
+
+      await StakedIPContract.connect(operator).redelegate(VAL0, VAL1, ethers.parseEther("2124"), 0, { value: FEE });
+      expect(await StakedIPContract.getValidatorStake(VAL0)).to.equal(0);
+      expect(await StakedIPContract.getValidatorStake(VAL1)).to.equal(ethers.parseEther("2124"));
     });
   });
 });
