@@ -40,6 +40,9 @@ contract StakedIP is Initializable, ERC4626Upgradeable, Ownable2StepUpgradeable,
     /// @dev Minimum time between two slash reports
     uint16 private constant SLASH_REPORT_TIMELOCK = 4 hours;
 
+    /// @dev Upper bound for the expected unbonding window used by the permissionless unstake.
+    uint32 public constant MAX_UNBONDING_WINDOW = 90 days;
+
     /// *****************
     /// * Storage slots *
     /// *****************
@@ -70,6 +73,17 @@ contract StakedIP is Initializable, ERC4626Upgradeable, Ownable2StepUpgradeable,
 
     mapping(bytes32 => uint256) private _validatorStake;
 
+    /// @dev Storage appended in the permissionless-unstake upgrade. Keep new slots BELOW this line.
+
+    /// @notice IP unstaked from validators that is still expected to land in the Withdrawal contract.
+    /// Counted as covering pending withdrawals until `unbondingEndTimestamp`.
+    uint256 public unbondingAmount;
+    /// @notice Time until which `unbondingAmount` is considered in flight. Extended by every new unstake.
+    uint64 public unbondingEndTimestamp;
+    /// @notice Expected time from an unstake until its IP arrives in the Withdrawal contract.
+    /// Zero disables `unstakeForWithdrawals()`.
+    uint32 public unbondingWindow;
+
     /// *******************
     /// * Events & errors *
     /// *******************
@@ -88,6 +102,9 @@ contract StakedIP is Initializable, ERC4626Upgradeable, Ownable2StepUpgradeable,
     event UpdateWithdrawal(address _caller, address _newWithdrawal);
     event ReportSlash(address _caller, uint256 _amount, bytes _validatorCmpPubkey);
     event UpdateMaxSlashPercent(address _caller, uint16 _newMaxSlashPercent);
+    event UpdateUnbondingWindow(address _caller, uint32 _newUnbondingWindow);
+    event SetUnbondingInFlight(address _caller, uint256 _amount, uint64 _endTimestamp);
+    event UnstakeForWithdrawals(address _caller, uint256 _covered, uint256 _unstaked, bytes _validator);
 
     error ArraySizeMismatch();
     error ValidatorHasStaking(bytes _validator);
@@ -116,6 +133,10 @@ contract StakedIP is Initializable, ERC4626Upgradeable, Ownable2StepUpgradeable,
     error InvalidUnstake(uint256 _remainingStake);
     error InvalidRedelegate(uint256 _remainingStake);
     error PendingWithdrawalsFullyCovered();
+    error PermissionlessUnstakeDisabled();
+    error InvalidUnbondingWindow(uint32 _unbondingWindow);
+    error InvalidUnbondingEnd(uint64 _endTimestamp);
+    error NothingToUnstake();
 
     modifier onlyFullyOperational() {
         require(fullyOperational, NotFullyOperational());
@@ -265,6 +286,26 @@ contract StakedIP is Initializable, ERC4626Upgradeable, Ownable2StepUpgradeable,
         _rewarderWhitlisted[_rewarder] = _whitelisted;
     }
 
+    /// @notice Set how long an unstake is counted as in flight. Zero disables `unstakeForWithdrawals()`.
+    /// @dev Should be the Story unbonding period plus a safety margin for the payout queue. Too short a window
+    /// lets a caller unstake the same shortfall twice; too long only delays the permissionless fallback.
+    function updateUnbondingWindow(uint32 _unbondingWindow) external onlyOwner {
+        require(_unbondingWindow <= MAX_UNBONDING_WINDOW, InvalidUnbondingWindow(_unbondingWindow));
+        unbondingWindow = _unbondingWindow;
+
+        emit UpdateUnbondingWindow(msg.sender, _unbondingWindow);
+    }
+
+    /// @notice Register IP that is already unbonding but not tracked by this contract,
+    /// e.g. unstakes made before this upgrade. Overrides the current in-flight state.
+    function setUnbondingInFlight(uint256 _amount, uint64 _endTimestamp) external onlyOwner {
+        require(_endTimestamp <= block.timestamp + MAX_UNBONDING_WINDOW, InvalidUnbondingEnd(_endTimestamp));
+        unbondingAmount = _amount;
+        unbondingEndTimestamp = _endTimestamp;
+
+        emit SetUnbondingInFlight(msg.sender, _amount, _endTimestamp);
+    }
+
     /// @notice Delete validators in bulk
     /// @dev The validators must have zero target percent. Call updateValidatorsTarget() before
     function bulkRemoveValidators(bytes[] calldata _validatorsCmpPubkey) external onlyOwner {
@@ -374,8 +415,56 @@ contract StakedIP is Initializable, ERC4626Upgradeable, Ownable2StepUpgradeable,
         );
 
         _validatorStake[validatorPubkeyHash] = validatorStakeAfterUnstake;
+        _recordUnbonding(_amount);
 
         emit Unstake(msg.sender, _validatorCmpPubkey, _amount, _delegation_id, _extraData);
+    }
+
+    /// ******************
+    /// * Permissionless *
+    /// ******************
+
+    /// @notice Liveness fallback: anyone can start the unbonding needed to pay pending withdrawals
+    /// when the operator has not done it. Covers what it can with idle IP held here, then unstakes the
+    /// remaining shortfall from the validator with the largest stake (flexible delegation, id 0).
+    /// @dev The caller pays the Story staking fee (msg.value == ipTokenStaking.fee()). The fee is refunded
+    /// when idle IP alone covers the shortfall. Can only ever unstake the shortfall reported by
+    /// `withdrawalShortfall()`, rounded up to Story's minimum unstake and rounding rules.
+    function unstakeForWithdrawals() external payable onlyFullyOperational checkStakingOperationsFee {
+        require(unbondingWindow > 0, PermissionlessUnstakeDisabled());
+
+        uint256 shortfall = withdrawalShortfall();
+        require(shortfall > 0, PendingWithdrawalsFullyCovered());
+
+        // 1. Use IP sitting idle in this contract (deposits not yet staked). msg.value is the fee, not idle IP.
+        uint256 idle = address(this).balance - msg.value;
+        uint256 covered = idle < shortfall ? idle : shortfall;
+        shortfall -= covered;
+
+        // 2. Unstake what idle IP could not cover.
+        uint256 unstaked;
+        bytes memory validatorCmpPubkey;
+        if (shortfall > 0) {
+            (validatorCmpPubkey, unstaked) = _permissionlessUnstakeTarget(shortfall);
+
+            _validatorStake[keccak256(validatorCmpPubkey)] -= unstaked;
+            _recordUnbonding(unstaked);
+        }
+
+        // Interactions last.
+        if (covered > 0) {
+            payable(withdrawal).sendValue(covered);
+            emit CoverWithdrawals(msg.sender, covered);
+        }
+
+        if (unstaked > 0) {
+            ipTokenStaking.unstake{ value: msg.value }(validatorCmpPubkey, 0, unstaked, '');
+            emit Unstake(msg.sender, validatorCmpPubkey, unstaked, 0, '');
+        } else {
+            payable(msg.sender).sendValue(msg.value);
+        }
+
+        emit UnstakeForWithdrawals(msg.sender, covered, unstaked, validatorCmpPubkey);
     }
 
     /// @notice Operator function to redelegate IP from one validator to another
@@ -427,6 +516,20 @@ contract StakedIP is Initializable, ERC4626Upgradeable, Ownable2StepUpgradeable,
             (rewards, ) = IRewardsManager(rewardsManager).getManagerAccrued();
         }
         return totalUnderlying + rewards;
+    }
+
+    /// @notice IP already unstaked and still expected to arrive in the Withdrawal contract.
+    function unbondingInFlight() public view returns (uint256) {
+        return block.timestamp < unbondingEndTimestamp ? unbondingAmount : 0;
+    }
+
+    /// @notice IP owed to pending withdrawals that is neither in the Withdrawal contract nor in flight.
+    /// Idle IP held by this contract is NOT subtracted; `unstakeForWithdrawals()` uses it first.
+    function withdrawalShortfall() public view returns (uint256) {
+        if (withdrawal == address(0)) return 0;
+        uint256 pending = IWithdrawal(withdrawal).totalPendingWithdrawals();
+        uint256 available = withdrawal.balance + unbondingInFlight();
+        return pending > available ? pending - available : 0;
     }
 
     function getValidators() external view returns (Validator[MAX_VALIDATORS] memory) {
@@ -588,6 +691,43 @@ contract StakedIP is Initializable, ERC4626Upgradeable, Ownable2StepUpgradeable,
     /// ***********
     /// * Private *
     /// ***********
+
+    /// @dev Adds `_amount` to the in-flight unbonding and extends its window. Amounts of an expired window
+    /// are dropped, since they should already be in the Withdrawal contract.
+    function _recordUnbonding(uint256 _amount) private {
+        uint256 inFlight = unbondingInFlight();
+        unbondingAmount = inFlight + _amount;
+        unbondingEndTimestamp = uint64(block.timestamp + unbondingWindow);
+    }
+
+    /// @dev Picks the validator with the largest tracked stake and the amount to unstake from it to cover
+    /// `_shortfall`, following Story rules: multiple of STAKE_ROUNDING, at least minUnstakeAmount, and never
+    /// leaving a remainder below minStakeAmount (in that case the whole stake is unstaked).
+    /// If the largest stake is smaller than the shortfall it is fully unstaked; call again for the rest.
+    function _permissionlessUnstakeTarget(
+        uint256 _shortfall
+    ) private view returns (bytes memory validatorCmpPubkey, uint256 amount) {
+        uint256 maxStake;
+        for (uint256 i = 0; i < validatorsLength; ++i) {
+            bytes memory pubkey = _validators[i].cmpPubkey;
+            uint256 stake = _validatorStake[keccak256(pubkey)];
+            if (stake > maxStake) {
+                maxStake = stake;
+                validatorCmpPubkey = pubkey;
+            }
+        }
+        require(maxStake > 0, NothingToUnstake());
+
+        uint256 rounding = ipTokenStaking.STAKE_ROUNDING();
+        uint256 minUnstake = ipTokenStaking.minUnstakeAmount();
+
+        amount = Math.ceilDiv(_shortfall, rounding) * rounding;
+        if (amount < minUnstake) amount = minUnstake;
+        if (amount >= maxStake || maxStake - amount < ipTokenStaking.minStakeAmount()) {
+            amount = maxStake - (maxStake % rounding);
+        }
+        require(amount >= minUnstake, NothingToUnstake());
+    }
 
     function _transferAndUnwrap(address _from, uint256 _amount) private {
         address asset = asset();
